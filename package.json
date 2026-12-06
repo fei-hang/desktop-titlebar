@@ -1,9 +1,12 @@
 {
   "name": "dsh-desktop-titlebar",
-  "version": "0.1.2",
-  "private": true,
+  "version": "0.0.1",
   "description": "Overrides the DSH Desktop title bar: a themed bar with New Session and Session History actions in its middle.",
   "type": "module",
+  "license": "Apache-2.0",
+  "publishConfig": {
+    "access": "public"
+  },
   "main": "lib/index.js",
   "exports": {
     ".": {
