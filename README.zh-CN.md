@@ -1,5 +1,7 @@
 # dsh-desktop-titlebar
 
+[![npm version](https://img.shields.io/npm/v/dsh-desktop-titlebar.svg)](https://www.npmjs.com/package/dsh-desktop-titlebar) [![English](https://img.shields.io/badge/README-English-2f6feb)](./README.md)
+
 DSH Desktop 的标题栏插件，接管窗口顶部的标题栏。
 
 它在窗口顶部画一条用应用自身配色渲染的栏，原生最小化 / 最大化 / 关闭按钮仍浮在

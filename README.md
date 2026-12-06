@@ -1,5 +1,7 @@
 # dsh-desktop-titlebar
 
+[![npm version](https://img.shields.io/npm/v/dsh-desktop-titlebar.svg)](https://www.npmjs.com/package/dsh-desktop-titlebar) [![简体中文](https://img.shields.io/badge/README-%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-2f6feb)](./README.zh-CN.md)
+
 A DSH Desktop plugin that replaces the window title bar.
 
 It paints a bar across the top of the window in the app's own colours, keeps the
