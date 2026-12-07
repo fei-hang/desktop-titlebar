@@ -32,13 +32,17 @@ export const inject = ['webServer']
 const RESTART_PATH = '/dsh-titlebar/restart'
 
 /** Milliseconds the helper waits before it kills the running application. */
-const KILL_DELAY_MS = 2000
-
-/** Milliseconds the helper waits between the kill and the relaunch. */
-const RELAUNCH_DELAY_MS = 3000
+const KILL_DELAY_MS = 1500
 
 /** Milliseconds the helper waits for the relaunched window before giving up. */
 const WINDOW_TIMEOUT_MS = 60000
+
+/**
+ * Environment variables that may name the Host's listening port. The helper
+ * uses it to confirm the relaunched app is actually serving again; when none is
+ * set the restart waits on the window alone.
+ */
+const PORT_ENV = ['DSH_WEB_PORT', 'DSH_PORT'] as const
 
 /** The slice of the Host web server this plugin uses. */
 interface WebServerLike {
@@ -67,6 +71,18 @@ function sendJson(response: ServerResponse, status: number, payload: unknown): v
 }
 
 /**
+ * Read the Host's listening port from the environment, when it is known.
+ * @returns the port, or 0 when no candidate variable is set.
+ */
+function readPort(): number {
+  for (const key of PORT_ENV) {
+    const value = Number.parseInt(process.env[key] ?? '', 10)
+    if (Number.isInteger(value) && value > 0 && value < 65536) return value
+  }
+  return 0
+}
+
+/**
  * Build the PowerShell body of the helper.
  *
  * It reads the live window's placement, kills the application, starts it again,
@@ -74,14 +90,23 @@ function sendJson(response: ServerResponse, status: number, payload: unknown): v
  * is left alone, so a windowed restart needs no second step.
  * @param executable - absolute path of the desktop executable.
  * @param windowName - process name without its extension.
+ * @param port - the Host's listening port, or 0 when unknown.
  * @returns the script text.
  */
-function helperScript(executable: string, windowName: string): string {
+function helperScript(executable: string, windowName: string, port: number): string {
   const quote = (value: string): string => `'${value.replaceAll("'", "''")}'`
   return [
-    "$ErrorActionPreference = 'Stop'",
+    "# Errors are logged, not fatal: this script runs headless after the app is",
+    "# gone, so a thrown error leaves the desktop with no window and no message.",
+    "$ErrorActionPreference = 'Continue'",
     `$exe = ${quote(executable)}`,
     `$windowName = ${quote(windowName)}`,
+    `$port = ${String(port)}`,
+    `$log = ${quote(join(tmpdir(), 'dsh-titlebar-restart.log'))}`,
+    'function Write-Log([string]$message) {',
+    '  try { Add-Content -LiteralPath $log -Value ((Get-Date).ToString("HH:mm:ss") + " " + $message) -ErrorAction SilentlyContinue } catch {}',
+    '}',
+    'Write-Log "restart requested; exe=$exe port=$port"',
     '',
     'Add-Type -TypeDefinition @"',
     'using System;',
@@ -139,17 +164,119 @@ function helperScript(executable: string, windowName: string): string {
     '# start the executable as a Node script instead of the desktop app.',
     'Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue',
     'Remove-Item Env:DSH_DESKTOP_NODE_EXECUTABLE -ErrorAction SilentlyContinue',
-    '& taskkill /F /IM "$windowName.exe" 2>$null | Out-Null',
-    `Start-Sleep -Milliseconds ${String(RELAUNCH_DELAY_MS)}`,
-    'Start-Process -FilePath $exe -WorkingDirectory (Split-Path -Parent $exe)',
     '',
+    '# The order matters more than the force does.',
+    '#',
+    '# Electron decides a renderer "crashed" when that renderer dies while the',
+    '# main process is still alive: it writes a crash report and flashes an error',
+    '# box. Killing children first therefore produces a dialog even though the',
+    '# kill itself succeeded. Taking the main process first removes the witness -',
+    '# the children become orphans and are reaped quietly, which is why the',
+    '# original one-line taskkill never showed an error.',
+    '#',
+    '# The main process is the one with a visible top-level window. It goes first;',
+    '# whatever is left afterwards is cleaned up by pid, with the same retry loop',
+    '# that fixed the "did not stop" case.',
+    '#',
+    '# The id is read defensively because CIM and Get-Process name it differently',
+    '# (ProcessId vs Id); a mixed list once passed $null to taskkill, which failed',
+    '# and aborted the script before the relaunch. Nothing here may throw either:',
+    '# a kill that cannot happen must not cost the restart.',
+    'function Get-LeftIds {',
+    '  $ids = @()',
+    '  try {',
+    '    $ids += @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |',
+    '      Where-Object { $_.Name -eq "$windowName.exe" } |',
+    '      ForEach-Object { [int]$_.ProcessId })',
+    '  } catch {}',
+    '  try {',
+    '    $ids += @(Get-Process -Name $windowName -ErrorAction SilentlyContinue |',
+    '      ForEach-Object { [int]$_.Id })',
+    '  } catch {}',
+    '  @($ids | Where-Object { $_ -gt 0 -and $_ -ne $PID } | Sort-Object -Unique)',
+    '}',
+    '',
+    '# The main process: the copy that owns a visible window. Falls back to the',
+    '# oldest copy, which is the one the user launched.',
+    'function Get-MainId {',
+    '  $windowed = @(Get-Process -Name $windowName -ErrorAction SilentlyContinue |',
+    '    Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero })',
+    '  if ($windowed.Count -gt 0) { return [int]$windowed[0].Id }',
+    '  $all = @(Get-LeftIds)',
+    '  if ($all.Count -eq 0) { return 0 }',
+    '  return [int]$all[0]',
+    '}',
+    '',
+    '$mainId = Get-MainId',
+    'Write-Log "main process id=$mainId"',
+    'if ($mainId -gt 0) {',
+    '  # No /T here: the tree must not be walked, or the children die first and',
+    '  # the crash dialog comes back.',
+    '  try { & taskkill /F /PID $mainId 2>$null | Out-Null } catch {}',
+    '  try { Stop-Process -Id $mainId -Force -ErrorAction SilentlyContinue } catch {}',
+    '}',
+    '',
+    '# With the main process gone the survivors are orphans nothing reports on.',
+    'for ($i = 0; $i -lt 20; $i++) {',
+    '  $ids = @(Get-LeftIds)',
+    '  if ($ids.Count -eq 0) { break }',
+    '  foreach ($id in $ids) {',
+    '    try { & taskkill /F /PID $id 2>$null | Out-Null } catch {}',
+    '    try { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue } catch {}',
+    '  }',
+    '  Start-Sleep -Milliseconds 400',
+    '}',
+    '# A survivor is a note, not an abort: the relaunch below still gets its',
+    '# chance, and throwing here used to leave nothing running at all.',
+    '$survivors = @(Get-LeftIds).Count',
+    'Write-Log "kill loop done; survivors=$survivors"',
+    '# Give Windows a moment to release the socket before the new copy binds it.',
+    'Start-Sleep -Milliseconds 400',
+    '$launchTime = (Get-Date).AddSeconds(-2)',
+    'try {',
+    '  Start-Process -FilePath $exe -WorkingDirectory (Split-Path -Parent $exe) | Out-Null',
+    '  Write-Log "relaunched"',
+    '} catch {',
+    '  Write-Log ("relaunch failed: " + $_.Exception.Message)',
+    '}',
+    '',
+    '# A relaunch only counts once a NEW copy is up and serving. Waiting on a',
+    '# window alone races a still-busy port: the old window can still be seen, the',
+    '# new instance then dies quietly, and the desktop is left with only the tray',
+    '# icon. The window is therefore taken only from a process started after launch.',
+    'function Get-NewMainWindow([datetime]$since) {',
+    '  foreach ($candidate in @(Get-Process -Name $windowName -ErrorAction SilentlyContinue)) {',
+    '    if ($candidate.MainWindowHandle -eq [IntPtr]::Zero) { continue }',
+    '    # StartTime throws for a process this account may not inspect; such a',
+    '    # candidate simply cannot be proven new, so it is skipped.',
+    '    try {',
+    '      if ($candidate.StartTime -gt $since) { return $candidate.MainWindowHandle }',
+    '    } catch { continue }',
+    '  }',
+    '  return [IntPtr]::Zero',
+    '}',
+    'function Test-Port {',
+    '  if ($port -le 0) { return $true }',
+    '  try {',
+    '    $client = New-Object System.Net.Sockets.TcpClient',
+    '    $task = $client.ConnectAsync("127.0.0.1", $port)',
+    '    $up = $task.Wait(400) -and $client.Connected',
+    '    $client.Close()',
+    '    return $up',
+    '  } catch { return $false }',
+    '}',
     `$deadline = (Get-Date).AddMilliseconds(${String(WINDOW_TIMEOUT_MS)})`,
+    '$handle = [IntPtr]::Zero',
     'while ((Get-Date) -lt $deadline) {',
+    '  $handle = Get-NewMainWindow $launchTime',
+    '  if ($handle -ne [IntPtr]::Zero -and (Test-Port)) { break }',
     '  Start-Sleep -Milliseconds 250',
-    '  $handle = Get-MainWindow',
-    '  if ($handle -ne [IntPtr]::Zero) { break }',
+    '}',
+    'if ($handle -eq [IntPtr]::Zero) {',
+    '  Write-Log "no new window appeared before the deadline"',
     '}',
     'if ($handle -ne [IntPtr]::Zero) {',
+    '  Write-Log "new window ready"',
     '  # The window is still settling into its first layout; act after that.',
     '  Start-Sleep -Milliseconds 700',
     '  if ($maximized) {',
@@ -159,6 +286,7 @@ function helperScript(executable: string, windowName: string): string {
     '  }',
     '}',
     '',
+    'Write-Log "helper finished"',
     'Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue',
     '',
   ].join('\r\n')
@@ -174,13 +302,14 @@ function helperScript(executable: string, windowName: string): string {
  * host, so nothing is drawn, and the PowerShell it starts with window style 0
  * stays invisible too.
  * @param executable - absolute path of the desktop executable.
+ * @param port - the Host's listening port, or 0 when unknown.
  * @returns absolute path of the VBScript launcher.
  */
-function writeHelper(executable: string): string {
+function writeHelper(executable: string, port: number): string {
   const windowName = basename(executable).replace(/\.exe$/iu, '')
   const worker = join(tmpdir(), 'dsh-titlebar-restart.ps1')
   const launcher = join(tmpdir(), 'dsh-titlebar-restart.vbs')
-  writeFileSync(worker, helperScript(executable, windowName), 'utf8')
+  writeFileSync(worker, helperScript(executable, windowName, port), 'utf8')
   const command = `powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "${worker}"`
   const lines = [
     'Set shell = CreateObject("WScript.Shell")',
@@ -234,7 +363,7 @@ export function apply(ctx: Context): void {
         return
       }
       try {
-        const script = writeHelper(executable)
+        const script = writeHelper(executable, readPort())
         const child = startHelper(script)
         child.on('error', (error: unknown) => {
           console.warn('[dsh-desktop-titlebar] restart helper failed', error)
